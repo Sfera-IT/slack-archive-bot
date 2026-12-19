@@ -108,14 +108,14 @@ searchable, and explicit bot mentions and engaged-thread AI replies keep their
 normal behavior without an extra duplicate warning.
 
 - The same normalized URL produces an immediate *same link* alert.
-- A different URL with the same extracted article text produces a *same content*
-  alert after background enrichment.
-- A different URL whose extracted content exceeds the configured similarity
+- Different URLs with identical extracted full text are silent, even when
+  their embeddings match.
+- Other URLs whose extracted content exceeds the configured similarity
   threshold produces a clearly labelled *potentially the same story* alert.
 
 Alerts cite the earlier Slack permalink and appear in the new message's thread.
-A repost inside the same Slack thread is silent. Cross-channel same-content and
-same-story comparisons run only between public channels; private-channel content
+A repost inside the same Slack thread is silent. Cross-channel same-story
+comparisons run only between public channels; private-channel content
 is never surfaced elsewhere. If Slack delivery is ambiguous, the bot suppresses
 automatic retry rather than risk posting the warning twice.
 
@@ -134,7 +134,7 @@ but cannot produce a semantic match.
 Amazon retail links (including regional domains and `amzn.to`, `amzn.eu`,
 `amzn.com`, and `a.co` short links) retain exact-URL checking only. Shared page
 templates and interstitials do not reliably identify a product, so these links
-cannot produce same-content or same-story alerts. The exclusion also applies
+cannot produce same-story alerts. The exclusion also applies
 to resolved/canonical Amazon destinations, existing cached documents, and
 partially completed scans; no cache reset is required.
 

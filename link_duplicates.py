@@ -520,7 +520,7 @@ def prepare_exact_duplicate_alert(
 
     if not allow_alert:
         # Preserve searchable links and enrichment, but also suppress the
-        # asynchronous same-content/story path, including after event replay.
+        # asynchronous same-story path, including after event replay.
         checked_at = now if now is not None else time.time()
         conn.execute(
             """
@@ -754,7 +754,7 @@ def prepare_enriched_duplicate_alerts(
     max_current_rows: int = 10,
     max_candidate_comparisons: int = 100,
 ) -> list[AlertClaim]:
-    """Advance resumable same-content/story scans within one work budget."""
+    """Advance resumable same-story scans within one work budget."""
     if not 0.0 <= similarity_threshold <= 1.0:
         raise ValueError("similarity_threshold must be between 0 and 1")
     if max_current_rows <= 0 or max_candidate_comparisons <= 0:
@@ -831,7 +831,7 @@ def prepare_enriched_duplicate_alerts(
         page = candidates[:page_size]
         comparisons_left -= len(page)
         state = json.loads(state_json or "{}")
-        content_match = _match_from_json(state.get("content_match"))
+        # Ignore legacy content_match checkpoints: identical full text is silent.
         semantic_payload = state.get("semantic_match")
         semantic_match = (
             (float(semantic_payload["score"]), _match_from_json(semantic_payload["match"]))
@@ -839,8 +839,6 @@ def prepare_enriched_duplicate_alerts(
             else None
         )
         # Scans started by an older version may already contain an Amazon match.
-        if content_match and not _document_supports_enriched_matching(conn, content_match.source_normalized_url):
-            content_match = None
         if semantic_match and not _document_supports_enriched_matching(conn, semantic_match[1].source_normalized_url):
             semantic_match = None
 
@@ -892,8 +890,7 @@ def prepare_enriched_duplicate_alerts(
                 and current_hash
                 and current_hash == source_hash
             ):
-                if content_match is None or match.source_posted_at > content_match.source_posted_at:
-                    content_match = match
+                # Do not relabel an identical document as a similar story.
                 continue
             score = _cosine_similarity(current_embedding, source_embedding)
             required = max(similarity_threshold, 0.97) if (
@@ -911,7 +908,6 @@ def prepare_enriched_duplicate_alerts(
 
         if has_more:
             state = {
-                "content_match": _match_to_json(content_match) if content_match else None,
                 "semantic_match": (
                     {"score": semantic_match[0], "match": _match_to_json(semantic_match[1])}
                     if semantic_match
@@ -940,23 +936,7 @@ def prepare_enriched_duplicate_alerts(
             break
 
         claim = None
-        if content_match is not None:
-            claim = claim_duplicate_alert(
-                conn,
-                current_channel=channel,
-                current_message_ts=message_ts,
-                current_thread_ts=thread_ts,
-                current_normalized_url=normalized_url,
-                match=content_match,
-                match_type="same_content",
-                text=(
-                    "⚠️ *Stesso contenuto, URL diverso*: questo documento sembra "
-                    f"già condiviso qui: {content_match.source_permalink}"
-                ),
-                score=1.0,
-                now=now,
-            )
-        elif semantic_match is not None:
+        if semantic_match is not None:
             score, match = semantic_match
             claim = claim_duplicate_alert(
                 conn,
@@ -978,7 +958,7 @@ def prepare_enriched_duplicate_alerts(
         _delete_match_scan(conn, scan)
         if claim is not None:
             claims.append(claim)
-        elif content_match is not None or semantic_match is not None:
+        elif semantic_match is not None:
             # A source/current association changed after the scan. Rescan the
             # still-unchecked row instead of discarding the next-best evidence.
             continue

@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import sys
@@ -438,7 +439,8 @@ def test_interrupted_claim_is_fail_closed_against_repeated_delivery():
     assert conn.execute("SELECT status FROM link_duplicate_alerts").fetchone()[0] == "claimed"
 
 
-def test_identical_extracted_content_precedes_semantic_similarity():
+@pytest.mark.parametrize("embedding", [[0.0, 1.0], [1.0, 0.0]])
+def test_identical_extracted_content_is_silent_even_with_matching_embeddings(embedding):
     conn = migrated_connection()
     add_channel(conn, "C1")
     add_channel(conn, "C2")
@@ -468,15 +470,14 @@ def test_identical_extracted_content_precedes_semantic_similarity():
         "https://mirror.example/story",
         content="Identical extracted article",
         content_hash="same-hash",
-        embedding=[0.0, 1.0],
+        embedding=embedding,
     )
 
-    claims = prepare_enriched_duplicate_alerts(conn, now=1100.0)
-
-    assert len(claims) == 1
-    assert claims[0].match_type == "same_content"
-    assert claims[0].score == 1.0
-    assert "URL diverso" in claims[0].text
+    assert prepare_enriched_duplicate_alerts(conn, now=1100.0) == []
+    assert conn.execute("SELECT COUNT(*) FROM link_duplicate_alerts").fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT duplicate_checked_at FROM message_links WHERE channel = 'C2'"
+    ).fetchone()[0] == 1100.0
 
 
 def test_identical_metadata_hash_is_not_definitive_content_match():
@@ -690,7 +691,7 @@ def test_out_of_order_enrichment_waits_for_pending_prior_document():
         "SELECT duplicate_checked_at FROM message_links WHERE channel = 'C2'"
     ).fetchone()[0] is None
 
-    complete_document(conn, "https://slow.example/report", content="Same", content_hash="same", embedding=[1, 0])
+    complete_document(conn, "https://slow.example/report", content="Related", content_hash="related", embedding=[1, 0])
     claims = prepare_enriched_duplicate_alerts(conn, now=1100.0)
     assert len(claims) == 1
     assert claims[0].current_channel == "C2"
@@ -820,8 +821,8 @@ def test_full_45_day_candidate_set_finds_match_older_than_200_newer_links():
     complete_document(
         conn,
         current_url,
-        content="Target article",
-        content_hash="target-hash",
+        content="Related target article",
+        content_hash="related-target-hash",
         embedding=[1, 0],
     )
     conn.execute(
@@ -866,7 +867,7 @@ def test_full_45_day_candidate_set_finds_match_older_than_200_newer_links():
 
     assert len(claims) == 1
     assert claims[0].source_message_ts == "700.0"
-    assert claims[0].match_type == "same_content"
+    assert claims[0].match_type == "same_story"
 
 
 @pytest.mark.parametrize("removed_side", ["current", "source"])
@@ -1080,8 +1081,29 @@ def test_amazon_lookalike_or_mentioned_urls_retain_story_matching(url):
     assert claims[0].match_type == "same_story"
 
 
-@pytest.mark.parametrize("evidence", ["identical_content", "similar_story"])
-def test_scan_resumed_after_upgrade_drops_amazon_winner_and_finds_eligible_story(monkeypatch, evidence):
+def test_resumed_scan_ignores_legacy_content_match():
+    conn = migrated_connection()
+    add_channel(conn, "C1")
+    add_channel(conn, "C2")
+    source = "https://source.example/report"
+    current = "https://current.example/report"
+    for channel, ts, url in [("C1", "900.1", source), ("C2", "1000.2", current)]:
+        add_link(conn, channel=channel, message_ts=ts, thread_ts=ts, normalized_url=url)
+        complete_document(conn, url, content="Report", content_hash="same", embedding=[1, 0])
+    conn.execute("UPDATE message_links SET duplicate_checked_at = 1 WHERE channel = 'C1'")
+    conn.commit()
+    assert prepare_enriched_duplicate_alerts(conn, now=1100.0, max_candidate_comparisons=1) == []
+    # Simulate a full-text match saved before the upgrade.
+    match = DuplicateMatch(current, source, "C1", "900.1", "900.1", "https://slack.com/old", 900.1)
+    conn.execute("UPDATE link_match_scans SET state_json = ?", (json.dumps({"content_match": vars(match)}),))
+    conn.commit()
+
+    assert prepare_enriched_duplicate_alerts(conn, now=1101.0) == []
+    assert conn.execute("SELECT COUNT(*) FROM link_match_scans").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM link_duplicate_alerts").fetchone()[0] == 0
+
+
+def test_scan_resumed_after_upgrade_drops_amazon_winner_and_finds_eligible_story(monkeypatch):
     conn = migrated_connection()
     add_channel(conn, "C1")
     add_channel(conn, "C2")
@@ -1092,7 +1114,7 @@ def test_scan_resumed_after_upgrade_drops_amazon_winner_and_finds_eligible_story
         channel = "C2" if url == current_url else "C1"
         add_link(conn, channel=channel, message_ts=timestamp, thread_ts=timestamp, normalized_url=url)
         complete_document(
-            conn, url, content="Report", content_hash="same" if evidence == "identical_content" else url,
+            conn, url, content=f"Report {url}", content_hash=url,
             embedding=[0.99, 0.01] if url == news_url else [1, 0],
         )
     conn.execute("UPDATE link_documents SET final_url = 'https://amazon.it/dp/B012345678' WHERE normalized_url = ?", (amazon_url,))
@@ -1106,7 +1128,7 @@ def test_scan_resumed_after_upgrade_drops_amazon_winner_and_finds_eligible_story
     claims = prepare_enriched_duplicate_alerts(conn, now=1101.0)
     assert len(claims) == 1
     assert claims[0].source_normalized_url == news_url
-    assert claims[0].match_type == ("same_content" if evidence == "identical_content" else "same_story")
+    assert claims[0].match_type == "same_story"
     assert conn.execute("SELECT COUNT(*) FROM link_match_scans").fetchone()[0] == 0
 
 
